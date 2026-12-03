@@ -217,6 +217,22 @@ def list_slots(disk: str) -> tuple:
     return default, [(l.split() + ['?'])[:2] for l in lines[1:]]   # [name, size]; '?' = no data dir
 
 
+KEYS_GLOB = '/usr/share/vyos/keys/*.minisign.pub'
+
+
+def verify_signature(tar: str, sig: str) -> bool:
+    """True if <sig> is a minisign signature of <tar> by any key in /usr/share/vyos/keys (current + next key)."""
+    from glob import glob
+    if not os.path.isfile(sig):
+        return False
+    for key in sorted(glob(KEYS_GLOB)):
+        r = subprocess.run(['minisign', '-V', '-q', '-p', key, '-m', tar, '-x', sig], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if r.returncode == 0:
+            return True
+    return False
+
+
 def add_image(image_path: str, vrf: str = None, username: str = '', password: str = '',
               no_prompt: bool = False, force: bool = False) -> None:
     from vyos.config_mgmt import unsaved_commits
@@ -245,6 +261,11 @@ def add_image(image_path: str, vrf: str = None, username: str = '', password: st
                 _download(tar, image_path, vrf, check_space=True)
             except Exception as e:
                 sys.exit(f'The image cannot be fetched from {_redact(image_path)}: {e}')
+            sig = tar + '.minisig'
+            try:
+                _download(sig, image_path.split('?')[0] + '.minisig' + (('?' + image_path.split('?', 1)[1]) if '?' in image_path else ''), vrf)
+            except Exception:
+                pass
             sums_url = image_path.rsplit('/', 1)[0] + '/SHA256SUMS'
             sums = os.path.join(work, 'SHA256SUMS')
             try:
@@ -254,10 +275,18 @@ def add_image(image_path: str, vrf: str = None, username: str = '', password: st
             name = image_path.rsplit('/', 1)[1].split('?')[0]
         else:
             tar, name = image_path, os.path.basename(image_path)
+            sig = tar + '.minisig'
             sums = os.path.join(os.path.dirname(os.path.abspath(tar)), 'SHA256SUMS')
             sums = sums if os.path.isfile(sums) else None
         if not os.path.isfile(tar):
             sys.exit(f'The image cannot be fetched from {image_path}: no such file')
+        if verify_signature(tar, sig):
+            print('Signature verified (minisign)')
+        elif force:
+            print('WARNING: signature missing or invalid, continuing because of --force.')
+        else:
+            sys.exit('The image signature is missing or invalid (minisign, /usr/share/vyos/keys); '
+                     'the image is refused. Use --force only for an image you trust.')
         if sums:
             want = {l.split()[1].lstrip('*'): l.split()[0] for l in open(sums) if len(l.split()) == 2}
             if name not in want:
